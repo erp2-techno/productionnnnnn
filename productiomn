@@ -1,0 +1,1025 @@
+"""
+INA Production Dashboard v3 — Complete Edition
+═════════════════════════════════════════════════════════════════
+Built on the full architecture mapped from INAFULL scan:
+  • IHS_OPEN   → Production_History (date×style×order aggregates)
+  • IHS_HISTORY → Hanger_Routing_Details_History (employee×operation level)
+  • IHS_HISTORY → Hanger_Master_History (hanger → style/order link)
+  • IHS_SHARED  → Employee_Master, Style_Master, Operation_Codes,
+                   Style_Planned_Orders, Employee_Target_Quantity
+
+10 Tabs: Overall, Date, Line, Style, Plan, Employee, Hourly,
+          Operation, Target vs Achieved, Raw Tables
+Plus: API key access for external sharing
+
+File:  /srv/INA/production_v3.py
+Run:   streamlit run production_v3.py --server.port 8501
+"""
+
+import streamlit as st
+import pymssql
+import pandas as pd
+from datetime import datetime, timedelta
+import hashlib, json, secrets, os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+st.set_page_config(page_title="INA Production v3", layout="wide")
+
+# ═══ Configuration ═══════════════════════════════════════════════
+LINES = {
+    "INA1": {"ip": "10.7.10.227", "user": "UserINA1"},
+    "INA2": {"ip": "10.7.10.212", "user": "UserINA2"},
+    "INA3": {"ip": "10.7.10.222", "user": "UserINA3"},
+    "INA4": {"ip": "10.7.10.203", "user": "UserINA4"},
+    "INA5": {"ip": "10.7.10.233", "user": "UserINA5"},
+    "INA6": {"ip": "10.7.10.207", "user": "INA6"},
+}
+PASSWORD = "Ina@123"
+ADMIN_PASSWORD = "INA_Admin@2026"   # ← Change this!
+API_KEYS_FILE = "/srv/INA/api_keys.json"
+
+# ═══ Connection Helpers ══════════════════════════════════════════
+def get_conn(ip, user, password, database):
+    # TDS 7.0 confirmed working for these servers — use it directly (no retry waste)
+    try:
+        return pymssql.connect(host=f"{ip}:1433", user=user, password=password,
+                               database=database, login_timeout=8, timeout=30,
+                               tds_version='7.0')
+    except Exception:
+        return None
+
+def fetch_df(conn, query):
+    try:
+        cur = conn.cursor(as_dict=True)
+        cur.execute(query)
+        rows = cur.fetchall()
+        cur.close()
+        return pd.DataFrame(rows) if rows else pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+
+# ═══ API Key Management ══════════════════════════════════════════
+def load_api_keys():
+    if os.path.exists(API_KEYS_FILE):
+        try:
+            with open(API_KEYS_FILE) as f: return json.load(f)
+        except: return {}
+    return {}
+
+def save_api_keys(keys):
+    try:
+        os.makedirs(os.path.dirname(API_KEYS_FILE), exist_ok=True)
+        with open(API_KEYS_FILE, "w") as f:
+            json.dump(keys, f, indent=2)
+        return True
+    except Exception as e:
+        st.error(f"Save failed: {e}")
+        return False
+
+def hash_key(k): return hashlib.sha256(k.encode()).hexdigest()
+def gen_api_key(): return f"ina_{secrets.token_urlsafe(32)}"
+
+def validate_api_key(k):
+    keys = load_api_keys()
+    h = hash_key(k)
+    for owner, info in keys.items():
+        if info.get("hash") == h and info.get("active", True):
+            return True, owner, info.get("scope", "summary")
+    return False, None, None
+
+# ═══ Main Data Fetcher ═══════════════════════════════════════════
+def fetch_line_data(line, cfg, since, until):
+    """Fetch all relevant tables from one INA line."""
+    out = {
+        "prod": pd.DataFrame(),       # Production_History
+        "hrdh": pd.DataFrame(),       # Hanger_Routing_Details_History
+        "hmh": pd.DataFrame(),        # Hanger_Master_History
+        "odp": pd.DataFrame(),        # ODP_Master
+        "emp": pd.DataFrame(),        # Employee_Master
+        "style": pd.DataFrame(),      # Style_Master
+        "opcode": pd.DataFrame(),     # Operation_Codes
+        "plan": pd.DataFrame(),       # Style_Planned_Orders
+        "target": pd.DataFrame(),     # Employee_Target_Quantity
+        "status": "Failed",
+    }
+
+    # IHS_OPEN — Production_History
+    c = get_conn(cfg["ip"], cfg["user"], PASSWORD, "IHS_OPEN")
+    if c:
+        out["status"] = "Connected"
+        df = fetch_df(c, f"""
+            SELECT WTH_key, WTH_Date, WTH_ST_Key, WTH_TargetQuantity,
+                   WTH_OrderNum, WTH_CompleteTime, WTH_ActualQuantity,
+                   WTH_ReworwQuantity, WTH_AllQuantity, WTH_NeedTocompleteQty,
+                   WTH_LastUpdtaTime, WTH_Complete_Operation
+            FROM IHS_OPEN.dbo.Production_History
+            WHERE WTH_Date >= '{since}' AND WTH_Date <= '{until}'
+        """)
+        out["prod"] = df
+        c.close()
+
+    # IHS_HISTORY — Hanger movement detail
+    c = get_conn(cfg["ip"], cfg["user"], PASSWORD, "IHS_HISTORY")
+    if c:
+        out["hrdh"] = fetch_df(c, f"""
+            SELECT HRDH_Key, HRDH_HMH_Key, HRDH_OC_Key, HRDH_EM_Key,
+                   HRDH_Line, HRDH_Workstation, HRDH_Completed_Time,
+                   HRDH_Started_Time
+            FROM IHS_HISTORY.dbo.Hanger_Routing_Details_History
+            WHERE HRDH_Completed_Time >= '{since}'
+              AND HRDH_Completed_Time <= '{until}'
+        """)
+        out["hmh"] = fetch_df(c, f"""
+            SELECT HMH_Key, HMH_HM_ID, HMH_Loaded_On_Line, HMH_ST_Key,
+                   HMH_STPO_Key, HMH_Lot_Number, HMH_Garments_Per_Hanger,
+                   HMH_Style_Standard_Minutes, HMH_Style_Production_Minutes,
+                   HMH_Completed_Time
+            FROM IHS_HISTORY.dbo.Hanger_Master_History
+            WHERE HMH_Completed_Time >= '{since}' AND HMH_Completed_Time <= '{until}'
+        """)
+        c.close()
+
+    # IHS — ODP_Master
+    c = get_conn(cfg["ip"], cfg["user"], PASSWORD, "IHS")
+    if c:
+        out["odp"] = fetch_df(c, f"""
+            SELECT ODP_Key, ODP_Date, ODP_Shift, ODP_EM_Key,
+                   ODP_Actual_Clock_In, ODP_Actual_Clock_Out
+            FROM IHS.dbo.ODP_Master
+            WHERE ODP_Date >= '{since}' AND ODP_Date <= '{until}'
+        """)
+        c.close()
+
+    # IHS_SHARED — masters
+    c = get_conn(cfg["ip"], cfg["user"], PASSWORD, "IHS_SHARED")
+    if c:
+        out["emp"] = fetch_df(c, """
+            SELECT EM_Key, EM_FirstName, EM_LastName, EM_LCD_Name,
+                   EM_Department, EM_Default_Target_Quantity
+            FROM IHS_SHARED.dbo.Employee_Master
+        """)
+        out["style"] = fetch_df(c, """
+            SELECT ST_Key, ST_ID, ST_Description, ST_Collection, ST_Line
+            FROM IHS_SHARED.dbo.Style_Master
+        """)
+        out["opcode"] = fetch_df(c, """
+            SELECT OC_Key, OC_Sub_Code, OC_Description, OC_Standard_Time
+            FROM IHS_SHARED.dbo.Operation_Codes
+        """)
+        out["plan"] = fetch_df(c, """
+            SELECT STPO_Key, STPO_ST_Key, STPO_ID, STPO_PlannedQuantity,
+                   STPO_PlanStartDate, STPO_PlanFinishDate, STPO_Completed
+            FROM IHS_SHARED.dbo.Style_Planned_Orders
+        """)
+        out["target"] = fetch_df(c, f"""
+            SELECT ETQ_EM_Key, ETQ_ODP_Date, ETQ_Target
+            FROM IHS_SHARED.dbo.Employee_Target_Quantity
+            WHERE ETQ_ODP_Date >= '{since}' AND ETQ_ODP_Date <= '{until}'
+        """)
+        c.close()
+
+    # Tag everything with the Line name
+    for k, df in out.items():
+        if isinstance(df, pd.DataFrame) and not df.empty and "Line" not in df.columns:
+            df.insert(0, "Line", line)
+
+    return out
+
+# ═══ Concat helper ═══════════════════════════════════════════════
+def collect(all_data, key):
+    frames = [d[key] for d in all_data.values() if isinstance(d.get(key), pd.DataFrame) and not d[key].empty]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+# ═══ Build joined views ══════════════════════════════════════════
+def build_production_view(all_data):
+    """Production_History + Style_Master."""
+    prod = collect(all_data, "prod")
+    if prod.empty:
+        return prod
+    prod["WTH_Date"] = pd.to_datetime(prod["WTH_Date"], errors="coerce")
+    prod["Date"] = prod["WTH_Date"].dt.date
+
+    # Numeric coercion
+    for c in ["WTH_TargetQuantity", "WTH_ActualQuantity", "WTH_ReworwQuantity",
+              "WTH_AllQuantity", "WTH_NeedTocompleteQty"]:
+        if c in prod.columns:
+            prod[c] = pd.to_numeric(prod[c], errors="coerce").fillna(0)
+
+    style = collect(all_data, "style")
+    if not style.empty:
+        sm = style[["ST_Key", "ST_ID", "ST_Description"]].drop_duplicates(subset=["ST_Key"])
+        prod = prod.merge(sm, left_on="WTH_ST_Key", right_on="ST_Key", how="left")
+        prod["Style_Display"] = prod.apply(
+            lambda r: f"{int(r['WTH_ST_Key'])} - {r['ST_Description']}"
+            if pd.notna(r.get("ST_Description")) else f"ST-{r.get('WTH_ST_Key','?')}",
+            axis=1
+        )
+    else:
+        prod["Style_Display"] = prod["WTH_ST_Key"].astype(str)
+
+    # Completion%
+    prod["Completion_%"] = ((prod["WTH_ActualQuantity"] / prod["WTH_TargetQuantity"]) * 100).replace(
+        [float("inf"), -float("inf")], 0).fillna(0).round(1)
+
+    return prod
+
+def build_hanger_view(all_data):
+    """HRDH + HMH + Employee + Style + Operation join."""
+    hrdh = collect(all_data, "hrdh")
+    if hrdh.empty:
+        return hrdh
+
+    hrdh["HRDH_Completed_Time"] = pd.to_datetime(hrdh["HRDH_Completed_Time"], errors="coerce")
+    hrdh["HRDH_Started_Time"] = pd.to_datetime(hrdh["HRDH_Started_Time"], errors="coerce")
+    hrdh["Date"] = hrdh["HRDH_Completed_Time"].dt.date
+    hrdh["Hour"] = hrdh["HRDH_Completed_Time"].dt.hour
+    hrdh["Cycle_Sec"] = (hrdh["HRDH_Completed_Time"] - hrdh["HRDH_Started_Time"]).dt.total_seconds()
+
+    # HMH for style/garments info
+    hmh = collect(all_data, "hmh")
+    if not hmh.empty:
+        hmh_slim = hmh[["HMH_Key", "HMH_ST_Key", "HMH_STPO_Key",
+                        "HMH_Garments_Per_Hanger", "HMH_Style_Standard_Minutes"]].drop_duplicates(subset=["HMH_Key"])
+        hrdh = hrdh.merge(hmh_slim, left_on="HRDH_HMH_Key", right_on="HMH_Key", how="left")
+
+    # Employee names
+    emp = collect(all_data, "emp")
+    if not emp.empty:
+        em = emp[["EM_Key", "EM_FirstName", "EM_LastName", "EM_LCD_Name"]].drop_duplicates(subset=["EM_Key"])
+        em["Employee_Name"] = em.apply(
+            lambda r: str(r["EM_LCD_Name"]).strip() if pd.notna(r.get("EM_LCD_Name"))
+            else f"{r.get('EM_FirstName','') or ''} {r.get('EM_LastName','') or ''}".strip(),
+            axis=1
+        )
+        em.loc[em["Employee_Name"].str.strip() == "", "Employee_Name"] = em["EM_Key"].apply(lambda x: f"EMP-{x}")
+        hrdh = hrdh.merge(em[["EM_Key", "Employee_Name"]],
+                          left_on="HRDH_EM_Key", right_on="EM_Key", how="left")
+        hrdh["Employee_Display"] = hrdh.apply(
+            lambda r: f"{int(r['HRDH_EM_Key'])} - {r['Employee_Name']}"
+            if pd.notna(r.get("Employee_Name")) else f"EMP-{r.get('HRDH_EM_Key','?')}",
+            axis=1
+        )
+
+    # Style names (via HMH_ST_Key)
+    style = collect(all_data, "style")
+    if not style.empty and "HMH_ST_Key" in hrdh.columns:
+        sm = style[["ST_Key", "ST_Description"]].drop_duplicates(subset=["ST_Key"])
+        hrdh = hrdh.merge(sm, left_on="HMH_ST_Key", right_on="ST_Key", how="left")
+        hrdh["Style_Display"] = hrdh.apply(
+            lambda r: f"{int(r['HMH_ST_Key'])} - {r['ST_Description']}"
+            if pd.notna(r.get("ST_Description")) and pd.notna(r.get("HMH_ST_Key"))
+            else "Unknown",
+            axis=1
+        )
+
+    # Operation names
+    opc = collect(all_data, "opcode")
+    if not opc.empty:
+        oc = opc[["OC_Key", "OC_Description", "OC_Standard_Time"]].drop_duplicates(subset=["OC_Key"])
+        hrdh = hrdh.merge(oc, left_on="HRDH_OC_Key", right_on="OC_Key", how="left")
+        hrdh["Operation_Display"] = hrdh.apply(
+            lambda r: f"{int(r['HRDH_OC_Key'])} - {r['OC_Description']}"
+            if pd.notna(r.get("OC_Description")) else f"OP-{r.get('HRDH_OC_Key','?')}",
+            axis=1
+        )
+
+    return hrdh
+
+# ═══ API Mode ═════════════════════════════════════════════════════
+try:
+    qp = st.query_params
+except Exception:
+    qp = {}
+
+if "api_key" in qp:
+    api_key = qp.get("api_key", "")
+    endpoint = qp.get("endpoint", "summary")
+    df_from = qp.get("from", (datetime.now().date() - timedelta(days=30)).isoformat())
+    df_to = qp.get("to", datetime.now().date().isoformat())
+    line_q = qp.get("line", "")
+
+    valid, owner, scope = validate_api_key(api_key)
+    if not valid:
+        st.json({"status": "error", "error": "Invalid API key", "code": 401})
+        st.stop()
+
+    lines_q = [line_q] if line_q and line_q in LINES else list(LINES.keys())
+    data = {ln: fetch_line_data(ln, LINES[ln], df_from, df_to + " 23:59:59") for ln in lines_q}
+    pv = build_production_view(data)
+    hv = build_hanger_view(data)
+
+    resp = {"status": "success", "api_user": owner, "scope": scope,
+            "endpoint": endpoint, "from": df_from, "to": df_to,
+            "generated_at": datetime.now().isoformat()}
+
+    if endpoint == "summary":
+        if pv.empty:
+            resp["data"] = []
+        else:
+            agg = pv.groupby("Line").agg(
+                Target=("WTH_TargetQuantity", "sum"),
+                Actual=("WTH_ActualQuantity", "sum"),
+                Rework=("WTH_ReworwQuantity", "sum"),
+                Pending=("WTH_NeedTocompleteQty", "sum"),
+            ).reset_index()
+            agg["Completion_%"] = ((agg["Actual"] / agg["Target"]) * 100).round(1).fillna(0)
+            resp["data"] = agg.to_dict(orient="records")
+    elif endpoint == "by_date":
+        if pv.empty:
+            resp["data"] = []
+        else:
+            agg = pv.groupby(["Line", "Date"]).agg(
+                Target=("WTH_TargetQuantity", "sum"), Actual=("WTH_ActualQuantity", "sum")
+            ).reset_index()
+            agg["Date"] = agg["Date"].astype(str)
+            resp["data"] = agg.to_dict(orient="records")
+    elif endpoint == "by_line":
+        if pv.empty:
+            resp["data"] = []
+        else:
+            agg = pv.groupby("Line").agg(
+                Target=("WTH_TargetQuantity", "sum"), Actual=("WTH_ActualQuantity", "sum")
+            ).reset_index()
+            resp["data"] = agg.to_dict(orient="records")
+    elif endpoint == "by_style":
+        if pv.empty:
+            resp["data"] = []
+        else:
+            cols = ["Line", "WTH_ST_Key", "ST_Description"] if scope == "full" else ["Line", "ST_Description"]
+            cols = [c for c in cols if c in pv.columns]
+            agg = pv.groupby(cols).agg(
+                Target=("WTH_TargetQuantity", "sum"), Actual=("WTH_ActualQuantity", "sum")
+            ).reset_index()
+            resp["data"] = agg.to_dict(orient="records")
+    elif endpoint == "by_employee":
+        if scope != "full":
+            resp = {"status": "error", "error": "by_employee requires 'full' scope", "code": 403}
+        elif hv.empty:
+            resp["data"] = []
+        else:
+            agg = hv.groupby(["Line", "HRDH_EM_Key", "Employee_Name"]).agg(
+                Operations=("HRDH_Key", "count")
+            ).reset_index()
+            resp["data"] = agg.to_dict(orient="records")
+    elif endpoint == "by_plan":
+        if pv.empty:
+            resp["data"] = []
+        else:
+            agg = pv.groupby(["Line", "WTH_OrderNum"]).agg(
+                Target=("WTH_TargetQuantity", "sum"), Actual=("WTH_ActualQuantity", "sum"),
+                Pending=("WTH_NeedTocompleteQty", "sum")
+            ).reset_index()
+            agg["Completion_%"] = ((agg["Actual"] / agg["Target"]) * 100).round(1).fillna(0)
+            resp["data"] = agg.to_dict(orient="records")
+    else:
+        resp = {"status": "error", "error": f"Unknown endpoint: {endpoint}", "code": 400}
+
+    if "data" in resp:
+        resp["meta"] = {"rows": len(resp["data"])}
+    st.json(resp)
+    st.stop()
+
+# ═══════════════════════════════════════════════════════════════
+# DASHBOARD MODE
+# ═══════════════════════════════════════════════════════════════
+
+st.title("🏭 INA Production Dashboard v3")
+st.caption("Direct live data • Target/Actual/Rework/Plan tracking • Employee & Operation level • API ready")
+
+# Session state
+for k in ["all_data", "conn_status", "prod_view", "hanger_view"]:
+    if k not in st.session_state:
+        st.session_state[k] = {} if k in ["all_data", "conn_status"] else pd.DataFrame()
+
+# Sidebar
+with st.sidebar:
+    st.header("⚙️ Filters")
+    sel_lines = st.multiselect("Lines", list(LINES.keys()), default=list(LINES.keys()))
+    df_from = st.date_input("From", datetime.now().date() - timedelta(days=30))
+    df_to = st.date_input("To", datetime.now().date())
+    fetch_btn = st.button("🚀 Fetch Data", type="primary", use_container_width=True)
+    st.divider()
+    show_api = st.checkbox("🔑 API Key Management")
+
+# Fetch
+if fetch_btn:
+    if not sel_lines:
+        st.error("Pick at least one line")
+        st.stop()
+
+    st.session_state.all_data = {}
+    st.session_state.conn_status = {}
+    progress = st.progress(0)
+    status = st.empty()
+    since = df_from.strftime("%Y-%m-%d")
+    until = df_to.strftime("%Y-%m-%d 23:59:59")
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=len(sel_lines)) as ex:
+        futures = {ex.submit(fetch_line_data, line, LINES[line], since, until): line
+                   for line in sel_lines}
+        for fut in as_completed(futures):
+            line = futures[fut]
+            try:
+                d = fut.result()
+            except Exception:
+                d = {"status": "Failed"}
+            st.session_state.all_data[line] = d
+            st.session_state.conn_status[line] = d.get("status", "Failed")
+            done += 1
+            status.info(f"🔌 Fetched {line} ({done}/{len(sel_lines)})")
+            progress.progress(done / len(sel_lines))
+
+    status.info("🔧 Building joined views...")
+    st.session_state.prod_view = build_production_view(st.session_state.all_data)
+    st.session_state.hanger_view = build_hanger_view(st.session_state.all_data)
+    status.success("✅ Done!")
+    st.rerun()
+
+# Connection Status
+if st.session_state.conn_status:
+    st.subheader("🔌 Connection Status")
+    cols = st.columns(6)
+    for i, (line, s) in enumerate(st.session_state.conn_status.items()):
+        with cols[i % 6]:
+            if s == "Connected":
+                st.success(f"**{line}** ✅")
+            else:
+                st.error(f"**{line}** ❌")
+
+# API Key Management
+if show_api:
+    st.divider()
+    st.subheader("🔑 API Key Management")
+    with st.expander("Admin Login", expanded=True):
+        pw = st.text_input("Admin Password", type="password")
+        if pw == ADMIN_PASSWORD:
+            st.success("Admin access granted")
+            keys = load_api_keys()
+            if keys:
+                rows = [{"Owner": o, "Scope": v.get("scope"), "Created": v.get("created","")[:10],
+                         "Active": "✅" if v.get("active",True) else "❌"} for o,v in keys.items()]
+                st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+            st.markdown("### Generate New Key")
+            new_owner = st.text_input("Owner name (e.g., friend_app)")
+            new_scope = st.selectbox("Scope", ["summary", "full"],
+                                      help="summary = aggregated only · full = includes employee names")
+            if st.button("➕ Generate"):
+                if new_owner and new_owner not in keys:
+                    nk = gen_api_key()
+                    keys[new_owner] = {"hash": hash_key(nk), "scope": new_scope,
+                                       "created": datetime.now().isoformat(), "active": True}
+                    if save_api_keys(keys):
+                        st.success(f"Generated for {new_owner}")
+                        st.warning("⚠️ Copy NOW — shown only once:")
+                        st.code(nk)
+                        st.info(f"""**Example URL:**
+```
+http://10.5.20.2:8501/?api_key={nk}&endpoint=summary&from=2026-05-01&to=2026-05-27
+```
+**Endpoints:** summary · by_date · by_line · by_style · by_plan · by_employee (needs full)
+**Filters:** &line=INA1 · &from=YYYY-MM-DD · &to=YYYY-MM-DD""")
+                elif new_owner in keys:
+                    st.error("Owner exists")
+
+            st.markdown("### Revoke / Delete")
+            if keys:
+                rk = st.selectbox("Select", [""] + list(keys.keys()))
+                c1, c2 = st.columns(2)
+                if rk and c1.button("🚫 Revoke"):
+                    keys[rk]["active"] = False
+                    save_api_keys(keys); st.rerun()
+                if rk and c2.button("❌ Delete"):
+                    del keys[rk]
+                    save_api_keys(keys); st.rerun()
+        elif pw:
+            st.error("Wrong password")
+
+# ═══════════════════════════════════════════════════════════════
+# REPORTS
+# ═══════════════════════════════════════════════════════════════
+if st.session_state.all_data:
+    pv = st.session_state.prod_view
+    hv = st.session_state.hanger_view
+
+    st.divider()
+
+    # Debug
+    with st.expander("🔍 Debug — Row counts per line/table"):
+        rows = []
+        for line, d in st.session_state.all_data.items():
+            rows.append({
+                "Line": line,
+                "prod": len(d["prod"]), "hrdh": len(d["hrdh"]),
+                "hmh": len(d["hmh"]), "odp": len(d["odp"]),
+                "emp": len(d["emp"]), "style": len(d["style"]),
+                "opcode": len(d["opcode"]), "plan": len(d["plan"]),
+                "target": len(d["target"]),
+            })
+        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        c1, c2 = st.columns(2)
+        c1.metric("Production view rows", len(pv))
+        c2.metric("Hanger view rows", len(hv))
+
+    if pv.empty and hv.empty:
+        st.warning("⚠️ Connected but no data in selected range. Widen the date range.")
+        st.stop()
+
+    tabs = st.tabs([
+        "📊 Overall",
+        "🔻 Drill Down",
+        "📅 Date Wise",
+        "🏭 Line Wise",
+        "👕 Style Wise",
+        "📋 Plan Wise",
+        "👤 Employee Wise",
+        "⏰ Hourly Flow",
+        "🔧 Operation Wise",
+        "🎯 Target vs Achieved",
+        "🗂️ Raw Tables",
+    ])
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 1 — Overall
+    # ───────────────────────────────────────────────────────────────
+    with tabs[0]:
+        st.subheader("📊 Overall KPIs")
+        if pv.empty:
+            st.warning("No Production_History data")
+        else:
+            tot_target = int(pv["WTH_TargetQuantity"].sum())
+            tot_actual = int(pv["WTH_ActualQuantity"].sum())
+            tot_rework = int(pv["WTH_ReworwQuantity"].sum())
+            tot_pending = int(pv["WTH_NeedTocompleteQty"].sum())
+            comp = (tot_actual / tot_target * 100) if tot_target > 0 else 0
+
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("🎯 Target", f"{tot_target:,}")
+            c2.metric("✅ Actual", f"{tot_actual:,}", f"{comp:.1f}%")
+            c3.metric("🔄 Rework", f"{tot_rework:,}")
+            c4.metric("⏳ Pending", f"{tot_pending:,}")
+            c5.metric("🏭 Lines", pv["Line"].nunique())
+
+            st.divider()
+            st.markdown("### Production by Line (Target vs Actual)")
+            line_agg = pv.groupby("Line").agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+            ).reset_index()
+            line_agg["Completion_%"] = ((line_agg["Actual"]/line_agg["Target"])*100).round(1).fillna(0)
+            c1, c2 = st.columns([1,2])
+            with c1:
+                st.dataframe(line_agg, use_container_width=True)
+            with c2:
+                chart_df = line_agg.set_index("Line")[["Target","Actual"]]
+                st.bar_chart(chart_df)
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 2 — Drill Down (Line → Date → Style → Employee)
+    # ───────────────────────────────────────────────────────────────
+    with tabs[1]:
+        st.subheader("🔻 Drill Down Explorer")
+        st.caption("Line → Date → Style → Employee — pick at each level to narrow down")
+
+        if pv.empty:
+            st.warning("No production data to drill into")
+        else:
+            # ── Level 1: Line ──
+            d_lines = sorted(pv["Line"].unique())
+            sel_line = st.selectbox("① Select Line", ["— all lines —"] + d_lines, key="dr_line")
+
+            lvl1 = pv if sel_line == "— all lines —" else pv[pv["Line"] == sel_line]
+
+            # breadcrumb
+            crumb = "🏭 All Lines" if sel_line == "— all lines —" else f"🏭 {sel_line}"
+
+            # Level 1 summary
+            l1 = lvl1.groupby("Line").agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+                Pending=("WTH_NeedTocompleteQty","sum"),
+            ).reset_index()
+            l1["Completion_%"] = ((l1["Actual"]/l1["Target"])*100).round(1).fillna(0)
+            st.markdown(f"**Level 1 — {crumb}**")
+            st.dataframe(l1, use_container_width=True)
+
+            if sel_line != "— all lines —":
+                # ── Level 2: Date ──
+                d_dates = sorted(lvl1["Date"].dropna().unique())
+                sel_date = st.selectbox("② Select Date", ["— all dates —"] + [str(x) for x in d_dates], key="dr_date")
+                lvl2 = lvl1 if sel_date == "— all dates —" else lvl1[lvl1["Date"].astype(str) == sel_date]
+                crumb2 = crumb + (f"  ›  📅 {sel_date}" if sel_date != "— all dates —" else "  ›  📅 all dates")
+
+                l2 = lvl2.groupby("Date").agg(
+                    Target=("WTH_TargetQuantity","sum"),
+                    Actual=("WTH_ActualQuantity","sum"),
+                    Rework=("WTH_ReworwQuantity","sum"),
+                ).reset_index()
+                l2["Completion_%"] = ((l2["Actual"]/l2["Target"])*100).round(1).fillna(0)
+                st.markdown(f"**Level 2 — {crumb2}**")
+                st.dataframe(l2, use_container_width=True)
+
+                if sel_date != "— all dates —":
+                    # ── Level 3: Style ──
+                    d_styles = sorted(lvl2["Style_Display"].dropna().unique())
+                    sel_style = st.selectbox("③ Select Style", ["— all styles —"] + list(d_styles), key="dr_style")
+                    lvl3 = lvl2 if sel_style == "— all styles —" else lvl2[lvl2["Style_Display"] == sel_style]
+                    crumb3 = crumb2 + (f"  ›  👕 {sel_style}" if sel_style != "— all styles —" else "  ›  👕 all styles")
+
+                    l3 = lvl3.groupby("Style_Display").agg(
+                        Target=("WTH_TargetQuantity","sum"),
+                        Actual=("WTH_ActualQuantity","sum"),
+                        Rework=("WTH_ReworwQuantity","sum"),
+                        Pending=("WTH_NeedTocompleteQty","sum"),
+                    ).reset_index()
+                    l3["Completion_%"] = ((l3["Actual"]/l3["Target"])*100).round(1).fillna(0)
+                    st.markdown(f"**Level 3 — {crumb3}**")
+                    st.dataframe(l3, use_container_width=True)
+
+                    if sel_style != "— all styles —":
+                        # ── Level 4: Employee (from hanger view) ──
+                        st.markdown(f"**Level 4 — {crumb3}  ›  👤 Employees**")
+                        if hv.empty:
+                            st.info("No employee-level (hanger) data for this selection")
+                        else:
+                            hsub = hv[hv["Line"] == sel_line]
+                            hsub = hsub[hsub["Date"].astype(str) == sel_date]
+                            if "Style_Display" in hsub.columns:
+                                hsub = hsub[hsub["Style_Display"] == sel_style]
+                            if hsub.empty:
+                                st.info("No matching employee operations for this Line/Date/Style")
+                            else:
+                                ecol = "Employee_Display" if "Employee_Display" in hsub.columns else "HRDH_EM_Key"
+                                l4 = hsub.groupby(ecol).agg(
+                                    Operations=("HRDH_Key","count"),
+                                    Op_Types=("HRDH_OC_Key","nunique"),
+                                    Avg_Cycle_Sec=("Cycle_Sec","mean"),
+                                ).reset_index()
+                                l4["Avg_Cycle_Sec"] = l4["Avg_Cycle_Sec"].round(1)
+                                l4 = l4.sort_values("Operations", ascending=False)
+                                st.dataframe(l4, use_container_width=True)
+                                st.bar_chart(l4.set_index(ecol)["Operations"])
+                                st.download_button("📥 CSV", l4.to_csv(index=False).encode(),
+                                                   f"drill_{sel_line}_{sel_date}.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 3 — Date Wise
+    # ───────────────────────────────────────────────────────────────
+    with tabs[2]:
+        st.subheader("📅 Date Wise Production")
+        if pv.empty:
+            st.warning("No data")
+        else:
+            lf = st.multiselect("Filter Line", sorted(pv["Line"].unique()), key="d_l")
+            df = pv if not lf else pv[pv["Line"].isin(lf)]
+
+            agg = df.groupby(["Date","Line"]).agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+                Pending=("WTH_NeedTocompleteQty","sum"),
+            ).reset_index().sort_values(["Date","Line"])
+            agg["Completion_%"] = ((agg["Actual"]/agg["Target"])*100).round(1).fillna(0)
+
+            st.markdown("#### Actual Production Trend")
+            pivot = agg.pivot(index="Date", columns="Line", values="Actual").fillna(0)
+            st.line_chart(pivot)
+
+            st.dataframe(agg, use_container_width=True)
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "date_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 4 — Line Wise
+    # ───────────────────────────────────────────────────────────────
+    with tabs[4]:
+        st.subheader("🏭 Line Wise Production")
+        if pv.empty:
+            st.warning("No data")
+        else:
+            agg = pv.groupby("Line").agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+                Pending=("WTH_NeedTocompleteQty","sum"),
+                Styles=("WTH_ST_Key","nunique"),
+                Orders=("WTH_OrderNum","nunique"),
+            ).reset_index()
+            agg["Completion_%"] = ((agg["Actual"]/agg["Target"])*100).round(1).fillna(0)
+            agg = agg.sort_values("Actual", ascending=False)
+
+            st.dataframe(agg, use_container_width=True)
+
+            st.markdown("#### Target vs Actual vs Rework")
+            chart = agg.set_index("Line")[["Target","Actual","Rework"]]
+            st.bar_chart(chart)
+
+            st.markdown("#### Compare Two Lines")
+            cc1, cc2 = st.columns(2)
+            lines_avail = sorted(pv["Line"].unique())
+            with cc1:
+                l1 = st.selectbox("Line A", lines_avail, key="ln_a")
+            with cc2:
+                l2 = st.selectbox("Line B", lines_avail,
+                                   index=min(1, len(lines_avail)-1), key="ln_b")
+            cmp = pv[pv["Line"].isin([l1,l2])].groupby(["Date","Line"]).agg(
+                Actual=("WTH_ActualQuantity","sum")
+            ).reset_index()
+            pivot = cmp.pivot(index="Date", columns="Line", values="Actual").fillna(0)
+            st.line_chart(pivot)
+
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "line_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 4 — Style Wise
+    # ───────────────────────────────────────────────────────────────
+    with tabs[4]:
+        st.subheader("👕 Style Wise Production")
+        if pv.empty:
+            st.warning("No data")
+        else:
+            lf = st.multiselect("Filter Line", sorted(pv["Line"].unique()), key="s_l")
+            df = pv if not lf else pv[pv["Line"].isin(lf)]
+
+            agg = df.groupby(["WTH_ST_Key","Style_Display"]).agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+                Pending=("WTH_NeedTocompleteQty","sum"),
+                Lines=("Line","nunique"),
+            ).reset_index()
+            agg["Completion_%"] = ((agg["Actual"]/agg["Target"])*100).round(1).fillna(0)
+            agg = agg.sort_values("Actual", ascending=False)
+
+            st.dataframe(agg, use_container_width=True)
+
+            st.markdown("#### Top 10 Styles by Actual Qty")
+            top10 = agg.head(10)
+            st.bar_chart(top10.set_index("Style_Display")["Actual"])
+
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "style_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 5 — Plan Wise
+    # ───────────────────────────────────────────────────────────────
+    with tabs[5]:
+        st.subheader("📋 Plan / Order Wise — Target vs Actual")
+        if pv.empty:
+            st.warning("No data")
+        else:
+            lf = st.multiselect("Filter Line", sorted(pv["Line"].unique()), key="p_l")
+            df = pv if not lf else pv[pv["Line"].isin(lf)]
+
+            agg = df.groupby(["Line","WTH_OrderNum","Style_Display"]).agg(
+                Target=("WTH_TargetQuantity","sum"),
+                Actual=("WTH_ActualQuantity","sum"),
+                Pending=("WTH_NeedTocompleteQty","sum"),
+                Rework=("WTH_ReworwQuantity","sum"),
+            ).reset_index()
+            agg["Completion_%"] = ((agg["Actual"]/agg["Target"])*100).round(1).fillna(0)
+            agg["Status"] = agg["Completion_%"].apply(
+                lambda x: "✅ Complete" if x >= 100 else ("🟢 On track" if x >= 75 else
+                          ("🟡 Behind" if x >= 40 else "🔴 Far behind"))
+            )
+            agg = agg.sort_values("Completion_%", ascending=True)
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Plans tracked", len(agg))
+            c2.metric("Avg completion %", f"{agg['Completion_%'].mean():.1f}%")
+            c3.metric("Complete (≥100%)", int((agg["Completion_%"] >= 100).sum()))
+
+            st.dataframe(agg, use_container_width=True)
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "plan_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 6 — Employee Wise (from HRDH)
+    # ───────────────────────────────────────────────────────────────
+    with tabs[6]:
+        st.subheader("👤 Employee Wise Production")
+        st.caption("Source: Hanger_Routing_Details_History — operation-level data")
+        if hv.empty:
+            st.warning("No hanger history data for this range")
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                lf = st.multiselect("Filter Line", sorted(hv["Line"].unique()), key="e_l")
+            with c2:
+                top_n = st.number_input("Top N", 5, 200, 25)
+
+            df = hv if not lf else hv[hv["Line"].isin(lf)]
+
+            group_col = "Employee_Display" if "Employee_Display" in df.columns else "HRDH_EM_Key"
+            agg = df.groupby(group_col).agg(
+                Operations=("HRDH_Key","count"),
+                Styles=("HMH_ST_Key","nunique") if "HMH_ST_Key" in df.columns else ("HRDH_Key","count"),
+                Op_Types=("HRDH_OC_Key","nunique"),
+                Lines=("Line","nunique"),
+                Avg_Cycle_Sec=("Cycle_Sec","mean"),
+            ).reset_index()
+            agg["Avg_Cycle_Sec"] = agg["Avg_Cycle_Sec"].round(1)
+            agg = agg.sort_values("Operations", ascending=False)
+
+            st.dataframe(agg.head(top_n), use_container_width=True)
+
+            st.markdown(f"#### Top {top_n} by Operations Completed")
+            top = agg.head(top_n)
+            st.bar_chart(top.set_index(group_col)["Operations"])
+
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "employee_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 7 — Hourly Flow
+    # ───────────────────────────────────────────────────────────────
+    with tabs[7]:
+        st.subheader("⏰ Hourly Hanger Flow")
+        if hv.empty:
+            st.warning("No hanger history data")
+        else:
+            lf = st.multiselect("Filter Line", sorted(hv["Line"].unique()), key="h_l")
+            df = hv if not lf else hv[hv["Line"].isin(lf)]
+
+            hourly = df.groupby(["Line","Date","Hour"]).size().reset_index(name="Hangers")
+            hourly["DateTime"] = pd.to_datetime(hourly["Date"].astype(str)) + pd.to_timedelta(hourly["Hour"], unit="h")
+            pivot = hourly.pivot_table(index="DateTime", columns="Line", values="Hangers", fill_value=0)
+            st.line_chart(pivot)
+
+            st.markdown("#### Hour-of-Day Pattern")
+            hod = df.groupby(["Line","Hour"]).size().reset_index(name="Hangers")
+            hod_pivot = hod.pivot(index="Hour", columns="Line", values="Hangers").fillna(0)
+            st.dataframe(hod_pivot, use_container_width=True)
+            st.line_chart(hod_pivot)
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 8 — Operation Wise
+    # ───────────────────────────────────────────────────────────────
+    with tabs[8]:
+        st.subheader("🔧 Operation Wise Analysis")
+        if hv.empty:
+            st.warning("No hanger history data")
+        else:
+            lf = st.multiselect("Filter Line", sorted(hv["Line"].unique()), key="o_l")
+            df = hv if not lf else hv[hv["Line"].isin(lf)]
+
+            group_col = "Operation_Display" if "Operation_Display" in df.columns else "HRDH_OC_Key"
+            agg = df.groupby(group_col).agg(
+                Times_Done=("HRDH_Key","count"),
+                Employees=("HRDH_EM_Key","nunique"),
+                Lines=("Line","nunique"),
+                Avg_Cycle_Sec=("Cycle_Sec","mean"),
+                Std_Time=("OC_Standard_Time","first"),
+            ).reset_index()
+            agg["Avg_Cycle_Sec"] = agg["Avg_Cycle_Sec"].round(1)
+            if "Std_Time" in agg.columns:
+                agg["Efficiency_%"] = ((agg["Std_Time"] / agg["Avg_Cycle_Sec"]) * 100).round(1)
+            agg = agg.sort_values("Times_Done", ascending=False)
+
+            st.dataframe(agg, use_container_width=True)
+
+            st.markdown("#### Top 15 Operations by Frequency")
+            top = agg.head(15)
+            st.bar_chart(top.set_index(group_col)["Times_Done"])
+
+            st.download_button("📥 CSV", agg.to_csv(index=False).encode(),
+                               "operation_wise.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 9 — Target vs Achieved
+    # ───────────────────────────────────────────────────────────────
+    with tabs[9]:
+        st.subheader("🎯 Daily Target vs Achieved (per Employee)")
+        target_df = collect(st.session_state.all_data, "target")
+        if target_df.empty:
+            st.warning("No Employee_Target_Quantity data")
+        elif hv.empty:
+            st.warning("No hanger history data to compute achieved")
+        else:
+            # Parse date
+            target_df["ETQ_ODP_Date"] = pd.to_datetime(target_df["ETQ_ODP_Date"], errors="coerce")
+            target_df["Date"] = target_df["ETQ_ODP_Date"].dt.date
+
+            # Achieved per employee per date
+            achieved = hv.groupby(["Line","HRDH_EM_Key","Date"]).size().reset_index(name="Achieved")
+
+            merged = target_df.merge(
+                achieved,
+                left_on=["Line","ETQ_EM_Key","Date"],
+                right_on=["Line","HRDH_EM_Key","Date"],
+                how="left"
+            )
+            merged["Achieved"] = merged["Achieved"].fillna(0).astype(int)
+            merged["Target"] = pd.to_numeric(merged["ETQ_Target"], errors="coerce").fillna(0).astype(int)
+            merged["Hit_%"] = ((merged["Achieved"]/merged["Target"])*100).replace(
+                [float("inf"),-float("inf")],0).fillna(0).round(1)
+
+            # Join employee names
+            emp = collect(st.session_state.all_data, "emp")
+            if not emp.empty:
+                em = emp[["EM_Key","EM_LCD_Name","EM_FirstName","EM_LastName"]].drop_duplicates(subset=["EM_Key"])
+                merged = merged.merge(em, left_on="ETQ_EM_Key", right_on="EM_Key", how="left")
+                merged["Employee_Display"] = merged.apply(
+                    lambda r: f"{int(r['ETQ_EM_Key'])} - {r['EM_LCD_Name']}"
+                    if pd.notna(r.get("EM_LCD_Name")) else f"EMP-{r.get('ETQ_EM_Key','?')}",
+                    axis=1
+                )
+
+            cols_show = ["Line","Date","Employee_Display","Target","Achieved","Hit_%"]
+            cols_show = [c for c in cols_show if c in merged.columns]
+            view = merged[cols_show].sort_values(["Date","Hit_%"], ascending=[False, False])
+
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Records", len(view))
+            c2.metric("Avg Hit %", f"{view['Hit_%'].mean():.1f}%")
+            c3.metric("Hit Target (≥100%)", int((view["Hit_%"] >= 100).sum()))
+
+            st.dataframe(view, use_container_width=True)
+            st.download_button("📥 CSV", view.to_csv(index=False).encode(),
+                               "target_vs_achieved.csv", "text/csv")
+
+    # ───────────────────────────────────────────────────────────────
+    # TAB 10 — Raw Tables
+    # ───────────────────────────────────────────────────────────────
+    with tabs[10]:
+        st.subheader("🗂️ Raw Tables Browser")
+        c1, c2 = st.columns(2)
+        with c1:
+            sel_line = st.selectbox("Line", list(st.session_state.all_data.keys()), key="raw_l")
+        with c2:
+            sel_table = st.selectbox("Table", [
+                "prod","hrdh","hmh","odp","emp","style","opcode","plan","target"
+            ], key="raw_t",
+            format_func=lambda x: {
+                "prod":"Production_History (IHS_OPEN)",
+                "hrdh":"Hanger_Routing_Details_History",
+                "hmh":"Hanger_Master_History",
+                "odp":"ODP_Master",
+                "emp":"Employee_Master",
+                "style":"Style_Master",
+                "opcode":"Operation_Codes",
+                "plan":"Style_Planned_Orders",
+                "target":"Employee_Target_Quantity",
+            }.get(x,x))
+
+        df = st.session_state.all_data[sel_line][sel_table]
+        if df.empty:
+            st.warning("No data")
+        else:
+            st.success(f"{len(df):,} rows × {len(df.columns)} columns")
+            st.dataframe(df, use_container_width=True)
+            st.download_button("📥 CSV", df.to_csv(index=False).encode(),
+                               f"{sel_line}_{sel_table}.csv", "text/csv")
+
+        st.divider()
+        st.markdown("### Joined Views")
+        cv1, cv2 = st.columns(2)
+        with cv1:
+            st.markdown("**Production View (Prod + Style joined)**")
+            st.caption(f"{len(pv):,} rows")
+            if not pv.empty:
+                st.dataframe(pv.head(200), use_container_width=True)
+                st.download_button("📥 Full CSV", pv.to_csv(index=False).encode(),
+                                   "production_view.csv", "text/csv", key="dl_pv")
+        with cv2:
+            st.markdown("**Hanger View (HRDH + HMH + Emp + Style + Op joined)**")
+            st.caption(f"{len(hv):,} rows")
+            if not hv.empty:
+                st.dataframe(hv.head(200), use_container_width=True)
+                st.download_button("📥 Full CSV", hv.to_csv(index=False).encode(),
+                                   "hanger_view.csv", "text/csv", key="dl_hv")
+
+else:
+    st.info("👈 Set filters in sidebar and click **🚀 Fetch Data** to begin.")
+    st.markdown("""
+### 📖 What This Dashboard Shows
+
+**10 Production Reports** built from your live INA SQL Servers:
+
+| Tab | Source | Shows |
+|---|---|---|
+| 📊 Overall | Production_History | Total Target / Actual / Rework / Pending |
+| 📅 Date Wise | Production_History | Daily production trend |
+| 🏭 Line Wise | Production_History | Line ranking + Line vs Line |
+| 👕 Style Wise | Production_History + Style_Master | Top styles + completion% |
+| 📋 Plan Wise | Production_History | Order/plan completion status |
+| 👤 Employee Wise | Hanger_Routing_Details_History + Employee_Master | Operator performance |
+| ⏰ Hourly Flow | Hanger_Routing_Details_History | Hangers per hour per line |
+| 🔧 Operation Wise | HRDH + Operation_Codes | Operation frequency + efficiency |
+| 🎯 Target vs Achieved | Employee_Target_Quantity + HRDH | Daily target hit rate |
+| 🗂️ Raw Tables | All 9 tables | Browse any table directly |
+
+### 🔑 API Access for External Sharing
+Enable **🔑 API Key Management** in sidebar → admin password → generate key.
+
+**Example API URL:**
+```
+http://10.5.20.2:8501/?api_key=ina_xxx&endpoint=summary&from=2026-05-01&to=2026-05-27
+```
+
+**Endpoints:** `summary` · `by_date` · `by_line` · `by_style` · `by_plan` · `by_employee`
+""")
